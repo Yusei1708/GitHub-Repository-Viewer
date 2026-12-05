@@ -213,6 +213,45 @@ export function filterRepositories(repos, query) {
 }
 
 /**
+ * Returns the primary activity timestamp for a repository, preferring pushed_at
+ * (latest commit/push) and falling back to updated_at or created_at for empty repos.
+ *
+ * @param {object|null|undefined} repo - Repository object
+ * @returns {string|null} ISO timestamp string or null
+ */
+export function getRepoActivityTimestamp(repo) {
+  if (!repo || typeof repo !== 'object') return null;
+  return repo.pushed_at || repo.updated_at || repo.created_at || null;
+}
+
+/**
+ * Sorts repositories by most recent commit push (pushed_at descending)
+ * without mutating the input array.
+ *
+ * @param {Array<object>} repos - Array of repository objects
+ * @returns {Array<object>} New sorted repository array
+ */
+export function sortRepositoriesByPushed(repos) {
+  if (!Array.isArray(repos)) return [];
+
+  const toEpoch = (isoStr) => {
+    if (!isoStr || typeof isoStr !== 'string') return 0;
+    const ms = new Date(isoStr).getTime();
+    return Number.isNaN(ms) ? 0 : ms;
+  };
+
+  return [...repos].sort((a, b) => {
+    const primaryDiff = toEpoch(getRepoActivityTimestamp(b)) - toEpoch(getRepoActivityTimestamp(a));
+    if (primaryDiff !== 0) return primaryDiff;
+
+    const updatedDiff = toEpoch(b?.updated_at) - toEpoch(a?.updated_at);
+    if (updatedDiff !== 0) return updatedDiff;
+
+    return (a?.name || '').toLowerCase().localeCompare((b?.name || '').toLowerCase());
+  });
+}
+
+/**
  * Formats an ISO 8601 date string into human-readable relative time.
  * Accepts an optional reference timestamp for deterministic testing.
  *
@@ -225,7 +264,7 @@ export function filterRepositories(repos, query) {
  * - >= 30 days: "MMM DD, YYYY" (e.g. "Sep 20, 2026")
  * - invalid/null: "N/A"
  *
- * @param {string|null|undefined} isoString - ISO date string (e.g. repo.updated_at)
+ * @param {string|null|undefined} isoString - ISO date string (e.g. repo.pushed_at or repo.updated_at)
  * @param {number} [nowTimestamp=Date.now()] - Reference epoch milliseconds
  * @returns {string}
  */
@@ -315,7 +354,7 @@ export async function fetchAllUserRepos(token, maxPages = 10) {
   const cleanToken = token.trim();
   const max = (typeof maxPages === 'number' && maxPages > 0) ? maxPages : 10;
 
-  let url = `${GITHUB_BASE_URL}/user/repos?per_page=100&sort=updated`;
+  let url = `${GITHUB_BASE_URL}/user/repos?per_page=100&sort=pushed&direction=desc`;
   const allRepos = [];
   let pageCount = 0;
 
@@ -366,7 +405,7 @@ export async function fetchAllUserRepos(token, maxPages = 10) {
     url = parseNextLink(linkHeader);
   }
 
-  return allRepos;
+  return sortRepositoriesByPushed(allRepos);
 }
 
 /**
@@ -509,6 +548,8 @@ export default {
   parseNextLink,
   classifyApiError,
   filterRepositories,
+  getRepoActivityTimestamp,
+  sortRepositoriesByPushed,
   formatRelativeTime,
   fetchUserProfile,
   fetchAllUserRepos,
@@ -529,6 +570,8 @@ if (typeof module !== 'undefined' && module.exports) {
     parseNextLink,
     classifyApiError,
     filterRepositories,
+    getRepoActivityTimestamp,
+    sortRepositoriesByPushed,
     formatRelativeTime,
     fetchUserProfile,
     fetchAllUserRepos,
@@ -545,6 +588,8 @@ if (typeof module !== 'undefined' && module.exports) {
       parseNextLink,
       classifyApiError,
       filterRepositories,
+      getRepoActivityTimestamp,
+      sortRepositoriesByPushed,
       formatRelativeTime,
       fetchUserProfile,
       fetchAllUserRepos,

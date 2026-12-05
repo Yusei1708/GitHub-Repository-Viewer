@@ -11,6 +11,8 @@ import {
   fetchAllUserRepos,
   fetchUserContributions,
   filterRepositories,
+  getRepoActivityTimestamp,
+  sortRepositoriesByPushed,
   formatRelativeTime,
   CONTRIBUTION_LEVEL_MAP
 } from './api.js';
@@ -371,7 +373,14 @@ function renderRepos(reposToRender) {
 
     const updated = document.createElement('span');
     updated.className = 'repo-updated';
-    updated.textContent = `Updated ${formatRelativeTime(repo.updated_at)}`;
+    const activityTimestamp = getRepoActivityTimestamp(repo);
+    updated.textContent = `Updated ${formatRelativeTime(activityTimestamp)}`;
+    if (activityTimestamp) {
+      const activityDate = new Date(activityTimestamp);
+      if (!Number.isNaN(activityDate.getTime())) {
+        updated.title = activityDate.toLocaleString();
+      }
+    }
     footer.appendChild(updated);
 
     li.appendChild(footer);
@@ -644,7 +653,7 @@ async function init() {
     if (token) {
       currentToken = token;
       userProfile = await getStorage(STORAGE_KEYS.PROFILE);
-      cachedRepos = (await getStorage(STORAGE_KEYS.REPOS)) || [];
+      cachedRepos = sortRepositoriesByPushed((await getStorage(STORAGE_KEYS.REPOS)) || []);
       cachedContributions = (await getStorage(STORAGE_KEYS.CONTRIBUTIONS)) || null;
 
       showDashboardView(userProfile, cachedRepos, cachedContributions);
