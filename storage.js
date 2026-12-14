@@ -174,6 +174,7 @@ export async function setStorage(items, value) {
 
   // In-memory fallback adapter
   for (const [k, v] of Object.entries(payload)) {
+    if (v === undefined) continue;
     memoryStore[k] = cloneValue(v);
   }
 }
@@ -283,22 +284,3 @@ export default {
   getMockStorage,
   resetMockStorage
 };
-
-// CommonJS compatibility export for test runners using require()
-if (typeof module !== 'undefined' && module.exports) {
-  module.exports = {
-    STORAGE_KEYS,
-    GH_PAT_TOKEN_KEY,
-    GH_USER_PROFILE_KEY,
-    GH_CACHED_REPOS_KEY,
-    GH_CACHED_CONTRIBUTIONS_KEY,
-    GH_LAST_CACHED_AT_KEY,
-    isExtensionEnvironment,
-    getStorage,
-    setStorage,
-    removeStorage,
-    clearStorage,
-    getMockStorage,
-    resetMockStorage
-  };
-}

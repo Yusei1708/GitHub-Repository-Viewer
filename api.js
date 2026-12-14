@@ -1,10 +1,12 @@
 /**
- * api.js - GitHub REST API Service & Data Logic for GitHub Chrome Extension
+ * api.js - GitHub REST & GraphQL API Service & Data Logic for GitHub Repository Viewer
  *
- * Manifest V3 compatible GitHub API client targeting GitHub REST API v2022-11-28.
+ * Manifest V3 compatible GitHub API client targeting GitHub REST API v2022-11-28
+ * and GitHub GraphQL API.
  * Supports Bearer authentication with fine-grained or classic Personal Access Tokens (PAT),
- * multi-page RFC 8288 Link header auto-pagination, robust error classification (401, 403, 429, network offline),
- * client-side instant search filtering, and relative date formatting.
+ * strict RFC 8288 Link header auto-pagination restricted to api.github.com,
+ * AbortSignal cancellation, cache-bypassing GETs, payload normalization,
+ * robust error classification, client-side filtering/sorting, and relative date formatting.
  *
  * Environment Behavior:
  * - In Node.js runtime (tests/verification): attaches User-Agent: GitHub-Chrome-Extension/1.0
@@ -69,30 +71,25 @@ export function getHeaders(token) {
 }
 
 /**
- * Parses RFC 8288 Link header to extract the URL for rel="next".
- * Handles single-link, multi-link, unquoted/quoted rel values, case-insensitive rel values,
- * and malformed inputs gracefully.
+ * Retrieves a header value case-insensitively from either a Fetch Headers instance
+ * or a plain object map.
  *
- * @param {string|null|undefined} linkHeader - Raw Link header from HTTP response
- * @returns {string|null} Next page URL or null if absent/invalid
+ * @param {Headers|Record<string, string>|null|undefined} headers
+ * @param {string} key
+ * @returns {string|null}
  */
-export function parseNextLink(linkHeader) {
-  if (!linkHeader || typeof linkHeader !== 'string') return null;
+export function getHeaderValue(headers, key) {
+  if (!headers || !key) return null;
 
-  const parts = linkHeader.split(',');
-  for (const part of parts) {
-    const sections = part.split(';');
-    if (sections.length < 2) continue;
+  if (typeof headers.get === 'function') {
+    return headers.get(key) ?? headers.get(key.toLowerCase()) ?? null;
+  }
 
-    const urlMatch = sections[0].match(/<([^>]+)>/);
-    if (!urlMatch) continue;
-
-    const url = urlMatch[1].trim();
-
-    for (let i = 1; i < sections.length; i++) {
-      const relMatch = sections[i].match(/rel=["']?([^"'\s;]+)["']?/i);
-      if (relMatch && relMatch[1].toLowerCase() === 'next') {
-        return url;
+  if (typeof headers === 'object') {
+    const target = key.toLowerCase();
+    for (const k of Object.keys(headers)) {
+      if (k.toLowerCase() === target) {
+        return headers[k] ?? null;
       }
     }
   }
@@ -101,9 +98,58 @@ export function parseNextLink(linkHeader) {
 }
 
 /**
+ * Parses RFC 8288 Link header to extract the URL for rel="next".
+ * Handles single-link, multi-link, space-separated multi-rel tokens (e.g. rel="prefetch next"),
+ * quoted/unquoted rel values, and case-insensitive rel tokens.
+ * Rejects any URL whose origin is not strictly https://api.github.com so PATs are never leaked.
+ *
+ * @param {string|null|undefined} linkHeader - Raw Link header from HTTP response
+ * @returns {string|null} Next page URL or null if absent/invalid/untrusted
+ */
+export function parseNextLink(linkHeader) {
+  if (!linkHeader || typeof linkHeader !== 'string') return null;
+
+  const parts = linkHeader.split(/,\s*(?=<)/);
+  for (const part of parts) {
+    const sections = part.split(';');
+    if (sections.length < 2) continue;
+
+    const urlMatch = sections[0].match(/<([^>]+)>/);
+    if (!urlMatch) continue;
+
+    const rawUrl = urlMatch[1].trim();
+    let hasNextRel = false;
+
+    for (let i = 1; i < sections.length; i++) {
+      const relMatch = sections[i].trim().match(/^rel\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s;]+))/i);
+      if (!relMatch) continue;
+      const relValue = (relMatch[1] ?? relMatch[2] ?? relMatch[3] ?? '').trim();
+      const tokens = relValue.split(/\s+/).filter(Boolean);
+      if (tokens.some(t => t.toLowerCase() === 'next')) {
+        hasNextRel = true;
+        break;
+      }
+    }
+
+    if (!hasNextRel) continue;
+
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol === 'https:' && parsed.origin === GITHUB_BASE_URL) {
+        return parsed.href;
+      }
+    } catch {
+      // Ignore malformed URLs
+    }
+  }
+
+  return null;
+}
+
+/**
  * Classifies API responses and errors into categorized error objects.
- * Accurately detects network outages, invalid tokens (401), rate limits (403/429),
- * insufficient scopes, and server errors (5xx).
+ * Accurately detects request aborts, network outages, invalid tokens (401),
+ * rate limits (403/429 with numeric or HTTP-date Retry-After), insufficient scopes, and server errors (5xx).
  *
  * @param {number} status - HTTP status code (0 for network exceptions)
  * @param {Headers|object} [headers={}] - Response headers
@@ -113,6 +159,14 @@ export function parseNextLink(linkHeader) {
  */
 export function classifyApiError(status, headers = {}, body = {}, networkError = null) {
   if (networkError) {
+    if (networkError.name === 'AbortError') {
+      return {
+        type: 'ABORTED',
+        message: 'Request aborted.',
+        status: 0
+      };
+    }
+
     return {
       type: 'NETWORK_ERROR',
       message: 'Network connection error. Please check your internet connection and try again.',
@@ -129,17 +183,9 @@ export function classifyApiError(status, headers = {}, body = {}, networkError =
   }
 
   if (status === 403 || status === 429) {
-    const getHeader = (key) => {
-      if (!headers) return null;
-      if (typeof headers.get === 'function') {
-        return headers.get(key) || headers.get(key.toLowerCase());
-      }
-      return headers[key] || headers[key.toLowerCase()] || null;
-    };
-
-    const remaining = getHeader('x-ratelimit-remaining');
-    const reset = getHeader('x-ratelimit-reset');
-    const retryAfter = getHeader('retry-after');
+    const remaining = getHeaderValue(headers, 'x-ratelimit-remaining');
+    const reset = getHeaderValue(headers, 'x-ratelimit-reset');
+    const retryAfter = getHeaderValue(headers, 'retry-after');
     const bodyMsg = (body && typeof body.message === 'string') ? body.message : '';
 
     const isRateLimit = remaining === '0' ||
@@ -149,10 +195,26 @@ export function classifyApiError(status, headers = {}, body = {}, networkError =
     if (isRateLimit) {
       let details = '';
       if (retryAfter) {
-        details = ` Please retry in ${retryAfter} seconds.`;
+        const trimmed = String(retryAfter).trim();
+        if (/^\d+$/.test(trimmed)) {
+          details = ` Please retry in ${trimmed} seconds.`;
+        } else {
+          const retryMs = Date.parse(trimmed);
+          if (!Number.isNaN(retryMs)) {
+            const diffSec = Math.max(0, Math.ceil((retryMs - Date.now()) / 1000));
+            if (diffSec <= 120) {
+              details = ` Please retry in ${diffSec} seconds.`;
+            } else {
+              const timeStr = new Date(retryMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+              details = ` Please retry after ${timeStr}.`;
+            }
+          } else {
+            details = ' Please retry shortly.';
+          }
+        }
       } else if (reset) {
-        const resetEpoch = parseInt(reset, 10);
-        if (!isNaN(resetEpoch)) {
+        const resetEpoch = parseInt(String(reset), 10);
+        if (!Number.isNaN(resetEpoch)) {
           const resetDate = new Date(resetEpoch * 1000);
           const diffMin = Math.max(0, Math.ceil((resetDate.getTime() - Date.now()) / 60000));
           const timeStr = resetDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -190,25 +252,145 @@ export function classifyApiError(status, headers = {}, body = {}, networkError =
 }
 
 /**
- * Pure function to filter repositories in-memory by name or description.
- * Safe against special regex characters (c++, .*, [a-z], etc.) and handles null descriptions.
+ * Strips unused fields from a GitHub user profile response to minimize storage footprint.
+ *
+ * @param {object} raw - Raw GitHub /user payload
+ * @returns {{ login: string, name: string, avatar_url: string, html_url: string, public_repos: number }}
+ */
+export function normalizeProfile(raw) {
+  const login = (raw && typeof raw.login === 'string') ? raw.login : '';
+  const displayName = (raw && typeof raw.name === 'string' && raw.name.trim()) ? raw.name.trim() : login;
+
+  return {
+    login,
+    name: displayName,
+    avatar_url: (raw && typeof raw.avatar_url === 'string') ? raw.avatar_url : '',
+    html_url: (raw && typeof raw.html_url === 'string' && raw.html_url)
+      ? raw.html_url
+      : (login ? `https://github.com/${login}` : 'https://github.com'),
+    public_repos: (raw && typeof raw.public_repos === 'number') ? raw.public_repos : 0
+  };
+}
+
+/**
+ * Strips unused URL/metadata bloat from a GitHub repository object (~94% smaller cache).
+ *
+ * @param {object} raw - Raw GitHub repository object
+ * @returns {object} Minimal normalized repository object
+ */
+export function normalizeRepo(raw) {
+  const isPrivate = Boolean(raw?.private);
+  const visibility = (typeof raw?.visibility === 'string' && raw.visibility)
+    ? raw.visibility
+    : (isPrivate ? 'private' : 'public');
+
+  return {
+    id: raw?.id ?? null,
+    name: typeof raw?.name === 'string' ? raw.name : '',
+    full_name: typeof raw?.full_name === 'string' ? raw.full_name : (typeof raw?.name === 'string' ? raw.name : ''),
+    owner: raw?.owner?.login ? { login: raw.owner.login } : null,
+    html_url: typeof raw?.html_url === 'string' ? raw.html_url : '',
+    private: isPrivate,
+    visibility,
+    fork: Boolean(raw?.fork),
+    archived: Boolean(raw?.archived),
+    description: typeof raw?.description === 'string' ? raw.description : null,
+    language: typeof raw?.language === 'string' ? raw.language : null,
+    stargazers_count: typeof raw?.stargazers_count === 'number' ? raw.stargazers_count : 0,
+    forks_count: typeof raw?.forks_count === 'number' ? raw.forks_count : 0,
+    pushed_at: typeof raw?.pushed_at === 'string' ? raw.pushed_at : null,
+    updated_at: typeof raw?.updated_at === 'string' ? raw.updated_at : null,
+    created_at: typeof raw?.created_at === 'string' ? raw.created_at : null
+  };
+}
+
+/**
+ * Safely parses a JSON response body, throwing a structured INVALID_RESPONSE error on malformed JSON.
+ *
+ * @param {Response} response
+ * @returns {Promise<any>}
+ */
+async function parseJsonResponse(response) {
+  try {
+    return await response.json();
+  } catch (parseErr) {
+    const err = new Error('Received an invalid response from GitHub API. Please try again.');
+    err.type = 'INVALID_RESPONSE';
+    err.status = response.status;
+    err.originalError = parseErr;
+    throw err;
+  }
+}
+
+/**
+ * Builds a structured API Error from a caught fetch error (network or AbortError).
+ *
+ * @param {Error} networkErr
+ * @returns {Error}
+ */
+function buildNetworkError(networkErr) {
+  const errorInfo = classifyApiError(0, {}, {}, networkErr);
+  const err = new Error(errorInfo.message);
+  err.type = errorInfo.type;
+  err.status = 0;
+  err.originalError = networkErr;
+  return err;
+}
+
+/**
+ * Builds a structured API Error from an HTTP non-OK response.
+ *
+ * @param {Response} response
+ * @returns {Promise<Error>}
+ */
+async function buildHttpError(response) {
+  const body = await response.json().catch(() => ({}));
+  const errorInfo = classifyApiError(response.status, response.headers, body);
+  const err = new Error(errorInfo.message);
+  err.type = errorInfo.type;
+  err.status = response.status;
+  err.details = errorInfo;
+  return err;
+}
+
+/**
+ * Pure function to filter repositories in-memory by visibility and search query
+ * across name, full_name (owner/repo), description, and language.
+ * Safe against special regex characters (c++, .*, [a-z], etc.) and handles null fields.
  *
  * @param {Array<object>} repos - Array of repository objects
  * @param {string} query - User search query
+ * @param {'all'|'public'|'private'} [visibility='all'] - Optional visibility filter
  * @returns {Array<object>} Filtered repository list
  */
-export function filterRepositories(repos, query) {
+export function filterRepositories(repos, query, visibility = 'all') {
   if (!Array.isArray(repos)) return [];
-  if (!query || typeof query !== 'string') return repos;
 
-  const q = query.trim().toLowerCase();
-  if (!q) return repos;
+  const q = (typeof query === 'string') ? query.trim().toLowerCase() : '';
+  const vis = (visibility === 'public' || visibility === 'private') ? visibility : 'all';
+
+  if (!q && vis === 'all') return repos;
 
   return repos.filter(repo => {
     if (!repo || typeof repo !== 'object') return false;
+
+    if (vis === 'public') {
+      if (repo.private || repo.visibility === 'private' || repo.visibility === 'internal') {
+        return false;
+      }
+    } else if (vis === 'private') {
+      if (!repo.private && repo.visibility !== 'private' && repo.visibility !== 'internal') {
+        return false;
+      }
+    }
+
+    if (!q) return true;
+
     const name = (typeof repo.name === 'string') ? repo.name.toLowerCase() : '';
+    const fullName = (typeof repo.full_name === 'string') ? repo.full_name.toLowerCase() : '';
     const desc = (typeof repo.description === 'string') ? repo.description.toLowerCase() : '';
-    return name.includes(q) || desc.includes(q);
+    const lang = (typeof repo.language === 'string') ? repo.language.toLowerCase() : '';
+    return name.includes(q) || fullName.includes(q) || desc.includes(q) || lang.includes(q);
   });
 }
 
@@ -225,13 +407,13 @@ export function getRepoActivityTimestamp(repo) {
 }
 
 /**
- * Sorts repositories by most recent commit push (pushed_at descending)
- * without mutating the input array.
+ * Sorts repositories according to the selected sort criterion without mutating the input array.
  *
  * @param {Array<object>} repos - Array of repository objects
+ * @param {'pushed'|'updated'|'stars'|'name'} [sortBy='pushed']
  * @returns {Array<object>} New sorted repository array
  */
-export function sortRepositoriesByPushed(repos) {
+export function sortRepositories(repos, sortBy = 'pushed') {
   if (!Array.isArray(repos)) return [];
 
   const toEpoch = (isoStr) => {
@@ -240,15 +422,50 @@ export function sortRepositoriesByPushed(repos) {
     return Number.isNaN(ms) ? 0 : ms;
   };
 
-  return [...repos].sort((a, b) => {
+  const compareNames = (a, b) => {
+    const nameDiff = (a?.name || '').toLowerCase().localeCompare((b?.name || '').toLowerCase());
+    if (nameDiff !== 0) return nameDiff;
+    return (a?.full_name || '').toLowerCase().localeCompare((b?.full_name || '').toLowerCase());
+  };
+
+  const comparePushed = (a, b) => {
     const primaryDiff = toEpoch(getRepoActivityTimestamp(b)) - toEpoch(getRepoActivityTimestamp(a));
     if (primaryDiff !== 0) return primaryDiff;
-
     const updatedDiff = toEpoch(b?.updated_at) - toEpoch(a?.updated_at);
     if (updatedDiff !== 0) return updatedDiff;
+    return compareNames(a, b);
+  };
 
-    return (a?.name || '').toLowerCase().localeCompare((b?.name || '').toLowerCase());
+  return [...repos].sort((a, b) => {
+    if (sortBy === 'updated') {
+      const aTime = a?.updated_at || a?.pushed_at || a?.created_at;
+      const bTime = b?.updated_at || b?.pushed_at || b?.created_at;
+      const diff = toEpoch(bTime) - toEpoch(aTime);
+      return diff !== 0 ? diff : compareNames(a, b);
+    }
+
+    if (sortBy === 'stars') {
+      const starsDiff = (b?.stargazers_count || 0) - (a?.stargazers_count || 0);
+      return starsDiff !== 0 ? starsDiff : comparePushed(a, b);
+    }
+
+    if (sortBy === 'name') {
+      return compareNames(a, b);
+    }
+
+    return comparePushed(a, b);
   });
+}
+
+/**
+ * Sorts repositories by most recent commit push (pushed_at descending)
+ * without mutating the input array.
+ *
+ * @param {Array<object>} repos - Array of repository objects
+ * @returns {Array<object>} New sorted repository array
+ */
+export function sortRepositoriesByPushed(repos) {
+  return sortRepositories(repos, 'pushed');
 }
 
 /**
@@ -272,7 +489,7 @@ export function formatRelativeTime(isoString, nowTimestamp = Date.now()) {
   if (!isoString || typeof isoString !== 'string') return 'N/A';
 
   const date = new Date(isoString);
-  if (isNaN(date.getTime())) return 'N/A';
+  if (Number.isNaN(date.getTime())) return 'N/A';
 
   const diffMs = nowTimestamp - date.getTime();
   if (diffMs < 0) return 'just now'; // Clamp future dates due to slight clock skew
@@ -293,12 +510,13 @@ export function formatRelativeTime(isoString, nowTimestamp = Date.now()) {
 
 /**
  * Fetches authenticated user profile from GET https://api.github.com/user.
- * Maps result to standardized profile object with display name fallback to login.
+ * Bypasses browser HTTP max-age caching to ensure fresh data on refresh.
  *
  * @param {string} token - GitHub PAT
+ * @param {{ signal?: AbortSignal }} [options={}]
  * @returns {Promise<{ login: string, name: string, avatar_url: string, html_url: string, public_repos: number }>}
  */
-export async function fetchUserProfile(token) {
+export async function fetchUserProfile(token, options = {}) {
   validateToken(token);
   const cleanToken = token.trim();
   const url = `${GITHUB_BASE_URL}/user`;
@@ -307,52 +525,52 @@ export async function fetchUserProfile(token) {
   try {
     response = await fetch(url, {
       method: 'GET',
-      headers: getHeaders(cleanToken)
+      headers: getHeaders(cleanToken),
+      cache: 'no-cache',
+      signal: options?.signal
     });
   } catch (networkErr) {
-    const errorInfo = classifyApiError(0, {}, {}, networkErr);
-    const err = new Error(errorInfo.message);
-    err.type = errorInfo.type;
-    err.status = 0;
-    err.originalError = networkErr;
-    throw err;
+    throw buildNetworkError(networkErr);
   }
 
   if (!response.ok) {
-    const body = await response.json().catch(() => ({}));
-    const errorInfo = classifyApiError(response.status, response.headers, body);
-    const err = new Error(errorInfo.message);
-    err.type = errorInfo.type;
+    throw await buildHttpError(response);
+  }
+
+  const raw = await parseJsonResponse(response);
+  if (!raw || typeof raw !== 'object' || typeof raw.login !== 'string') {
+    const err = new Error('Received an invalid user profile response from GitHub API.');
+    err.type = 'INVALID_RESPONSE';
     err.status = response.status;
-    err.details = errorInfo;
     throw err;
   }
 
-  const raw = await response.json();
-  const displayName = (raw.name && String(raw.name).trim()) ? raw.name : raw.login;
-
-  return {
-    ...raw,
-    login: raw.login,
-    name: displayName,
-    avatar_url: raw.avatar_url || '',
-    html_url: raw.html_url || `https://github.com/${raw.login}`,
-    public_repos: typeof raw.public_repos === 'number' ? raw.public_repos : 0
-  };
+  return normalizeProfile(raw);
 }
 
 /**
  * Fetches all accessible repositories for the authenticated user from GET /user/repos.
- * Traverses RFC 8288 Link headers for pagination up to maxPages.
+ * Traverses RFC 8288 Link headers for pagination up to maxPages and normalizes payloads.
  *
  * @param {string} token - GitHub PAT
- * @param {number} [maxPages=10] - Safety cap for pagination
- * @returns {Promise<Array<object>>} Accumulated list of repositories
+ * @param {number|{ maxPages?: number, signal?: AbortSignal }} [maxPagesOrOptions=10] - Page cap or options
+ * @param {{ signal?: AbortSignal }} [options={}]
+ * @returns {Promise<Array<object>>} Accumulated normalized list of repositories
  */
-export async function fetchAllUserRepos(token, maxPages = 10) {
+export async function fetchAllUserRepos(token, maxPagesOrOptions = 10, options = {}) {
   validateToken(token);
   const cleanToken = token.trim();
-  const max = (typeof maxPages === 'number' && maxPages > 0) ? maxPages : 10;
+
+  let max = 10;
+  let opts = options;
+  if (typeof maxPagesOrOptions === 'object' && maxPagesOrOptions !== null) {
+    opts = maxPagesOrOptions;
+    if (typeof opts.maxPages === 'number' && opts.maxPages > 0) {
+      max = opts.maxPages;
+    }
+  } else if (typeof maxPagesOrOptions === 'number' && maxPagesOrOptions > 0) {
+    max = maxPagesOrOptions;
+  }
 
   let url = `${GITHUB_BASE_URL}/user/repos?per_page=100&sort=pushed&direction=desc`;
   const allRepos = [];
@@ -365,43 +583,37 @@ export async function fetchAllUserRepos(token, maxPages = 10) {
     try {
       response = await fetch(url, {
         method: 'GET',
-        headers: getHeaders(cleanToken)
+        headers: getHeaders(cleanToken),
+        cache: 'no-cache',
+        signal: opts?.signal
       });
     } catch (networkErr) {
-      const errorInfo = classifyApiError(0, {}, {}, networkErr);
-      const err = new Error(errorInfo.message);
-      err.type = errorInfo.type;
-      err.status = 0;
-      err.originalError = networkErr;
-      throw err;
+      throw buildNetworkError(networkErr);
     }
 
     if (!response.ok) {
-      const body = await response.json().catch(() => ({}));
-      const errorInfo = classifyApiError(response.status, response.headers, body);
-      const err = new Error(errorInfo.message);
-      err.type = errorInfo.type;
+      throw await buildHttpError(response);
+    }
+
+    const repos = await parseJsonResponse(response);
+    if (!Array.isArray(repos)) {
+      const err = new Error('Received an invalid repository list from GitHub API.');
+      err.type = 'INVALID_RESPONSE';
       err.status = response.status;
-      err.details = errorInfo;
       throw err;
     }
 
-    const repos = await response.json().catch(() => []);
-    if (!Array.isArray(repos) || repos.length === 0) {
+    if (repos.length === 0) {
       break;
     }
 
-    allRepos.push(...repos);
-
-    let linkHeader = null;
-    if (response.headers) {
-      if (typeof response.headers.get === 'function') {
-        linkHeader = response.headers.get('Link') || response.headers.get('link');
-      } else {
-        linkHeader = response.headers.Link || response.headers.link || response.headers.LINK || null;
+    for (const repo of repos) {
+      if (repo && typeof repo === 'object') {
+        allRepos.push(normalizeRepo(repo));
       }
     }
 
+    const linkHeader = getHeaderValue(response.headers, 'link');
     url = parseNextLink(linkHeader);
   }
 
@@ -414,13 +626,14 @@ export async function fetchAllUserRepos(token, maxPages = 10) {
  *
  * @param {string} token - GitHub PAT
  * @param {string|null} [username=null] - GitHub username/handle
+ * @param {{ signal?: AbortSignal }} [options={}]
  * @returns {Promise<{
  *   totalContributions: number,
  *   months: Array<{ name: string, year: number, firstDay: string, totalWeeks: number }>,
  *   weeks: Array<{ contributionDays: Array<{ date: string, weekday: number, contributionCount: number, contributionLevel: string }> }>
  * }>}
  */
-export async function fetchUserContributions(token, username = null) {
+export async function fetchUserContributions(token, username = null, options = {}) {
   validateToken(token);
   const cleanToken = token.trim();
 
@@ -487,28 +700,18 @@ export async function fetchUserContributions(token, username = null) {
     response = await fetch(GITHUB_GRAPHQL_URL, {
       method: 'POST',
       headers,
-      body: JSON.stringify(bodyPayload)
+      body: JSON.stringify(bodyPayload),
+      signal: options?.signal
     });
   } catch (networkErr) {
-    const errorInfo = classifyApiError(0, {}, {}, networkErr);
-    const err = new Error(errorInfo.message);
-    err.type = errorInfo.type;
-    err.status = 0;
-    err.originalError = networkErr;
-    throw err;
+    throw buildNetworkError(networkErr);
   }
 
   if (!response.ok) {
-    const body = await response.json().catch(() => ({}));
-    const errorInfo = classifyApiError(response.status, response.headers, body);
-    const err = new Error(errorInfo.message);
-    err.type = errorInfo.type;
-    err.status = response.status;
-    err.details = errorInfo;
-    throw err;
+    throw await buildHttpError(response);
   }
 
-  const json = await response.json().catch(() => ({}));
+  const json = await parseJsonResponse(response);
   if (json.errors && Array.isArray(json.errors) && json.errors.length > 0) {
     const firstErr = json.errors[0];
     const errMsg = firstErr.message || 'GraphQL query returned errors';
@@ -545,55 +748,17 @@ export default {
   isNodeEnvironment,
   validateToken,
   getHeaders,
+  getHeaderValue,
   parseNextLink,
   classifyApiError,
+  normalizeProfile,
+  normalizeRepo,
   filterRepositories,
   getRepoActivityTimestamp,
+  sortRepositories,
   sortRepositoriesByPushed,
   formatRelativeTime,
   fetchUserProfile,
   fetchAllUserRepos,
   fetchUserContributions
 };
-
-// CommonJS compatibility export for test runners using require()
-if (typeof module !== 'undefined' && module.exports) {
-  module.exports = {
-    GITHUB_BASE_URL,
-    GITHUB_GRAPHQL_URL,
-    GITHUB_API_VERSION,
-    USER_AGENT,
-    CONTRIBUTION_LEVEL_MAP,
-    isNodeEnvironment,
-    validateToken,
-    getHeaders,
-    parseNextLink,
-    classifyApiError,
-    filterRepositories,
-    getRepoActivityTimestamp,
-    sortRepositoriesByPushed,
-    formatRelativeTime,
-    fetchUserProfile,
-    fetchAllUserRepos,
-    fetchUserContributions,
-    default: {
-      GITHUB_BASE_URL,
-      GITHUB_GRAPHQL_URL,
-      GITHUB_API_VERSION,
-      USER_AGENT,
-      CONTRIBUTION_LEVEL_MAP,
-      isNodeEnvironment,
-      validateToken,
-      getHeaders,
-      parseNextLink,
-      classifyApiError,
-      filterRepositories,
-      getRepoActivityTimestamp,
-      sortRepositoriesByPushed,
-      formatRelativeTime,
-      fetchUserProfile,
-      fetchAllUserRepos,
-      fetchUserContributions
-    }
-  };
-}

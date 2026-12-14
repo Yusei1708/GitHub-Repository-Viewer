@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "GitHub Repository Viewer",
-  "version": "1.0.0",
-  "description": "View your GitHub profile and repositories with fine-grained personal access tokens.",
+  "version": "1.1.0",
+  "description": "View your GitHub profile, contributions heatmap, and repositories with Personal Access Tokens.",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",

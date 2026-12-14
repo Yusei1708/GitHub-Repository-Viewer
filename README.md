@@ -16,15 +16,15 @@ Một tiện ích mở rộng (Chrome Extension) hiện đại, gọn gàng, s�
 
 ## ✨ Tính năng nổi bật
 
-- 👤 **Xem nhanh tài khoản**: Hiển thị ảnh đại diện (avatar) và tên tài khoản GitHub (name + login handle).
-- 🟩 **Biểu đồ đóng góp GitHub (Contributions Heatmap)**: Hiển thị bảng nhiệt 53 tuần đóng góp với 5 sắc độ màu Dark Mode chuẩn GitHub, nhãn tháng & ngày trong tuần, tooltip chi tiết từng ngày và cuộn ngang mượt mà.
-- 📦 **Danh sách Repository đầy đủ**: Hiển thị tất cả repository bạn có quyền truy cập (bao gồm cả Public và Private). Hỗ trợ tự động phân trang (pagination) tải đầy đủ khi tài khoản có trên 100 repo.
-- 🏷️ **Thông tin trực quan**: Tên repo, huy hiệu trạng thái (Public/Private), mô tả repo, ngôn ngữ lập trình chính và thời gian cập nhật gần nhất (dạng tương đối như *2h ago*, *yesterday*, *Sep 20, 2026*).
-- 🔍 **Tìm kiếm tức thì**: Lọc repository theo tên hoặc nội dung mô tả ngay khi gõ phím, có nút xóa nhanh tìm kiếm.
-- 🔄 **Làm mới dữ liệu**: Nút tải lại (Reload) có hiệu ứng xoay mượt mà, giữ nguyên bộ nhớ đệm nếu gặp sự cố mạng.
-- 🚨 **Xử lý lỗi thông minh**: Thông báo rõ ràng khi token hết hạn/sai (401), thiếu quyền (403), giới hạn lượt gọi GitHub API (Rate Limit kèm thời gian đếm ngược reset) hoặc mất kết nối mạng.
-- 🔌 **Ngắt kết nối an toàn (Disconnect)**: Xóa sạch toàn bộ token và dữ liệu đệm khỏi trình duyệt, đưa extension về màn hình thiết lập ban đầu.
-- ⚡ **Thuần Vanilla**: Viết bằng HTML5, CSS3 và ES Modules, không cần Node.js build step, cài đặt chạy ngay.
+- 👤 **Xem nhanh tài khoản**: Hiển thị ảnh đại diện (avatar), tên tài khoản GitHub (hỗ trợ click mở trang profile) và tổng số repository.
+- 🟩 **Biểu đồ đóng góp GitHub (Contributions Heatmap)**: Hiển thị tổng số đóng góp trong năm qua kèm bảng nhiệt 53 tuần với 5 sắc độ màu Dark Mode chuẩn GitHub, nhãn tháng & ngày trong tuần, tooltip tự căn mép chi tiết từng ngày (hỗ trợ cả bàn phím) và cuộn ngang mượt mà.
+- 📦 **Danh sách Repository đầy đủ**: Hiển thị tất cả repository bạn có quyền truy cập (Public, Private, Internal — tự động phân trang khi tài khoản có trên 100 repo, hiển thị dạng `owner/repo` với các repo thuộc tổ chức/người khác).
+- 🏷️ **Thông tin trực quan**: Tên repo, huy hiệu trạng thái (Public/Private/Internal), nhãn `Fork`/`Archived`, mô tả repo, ngôn ngữ lập trình kèm màu chuẩn GitHub Linguist, số sao (`★`), số fork và thời gian push/cập nhật gần nhất.
+- 🔍 **Tìm kiếm & Lọc tức thì**: Lọc repository theo tên, `owner/repo`, mô tả hoặc ngôn ngữ lập trình; lọc nhanh theo `All` / `Public` / `Private` và sắp xếp theo `Recently pushed`, `Recently updated`, `Most stars` hoặc `Name (A–Z)`.
+- 🔄 **Làm mới dữ liệu**: Nút tải lại (Reload) bỏ qua HTTP cache cũ, hiển thị mốc thời gian đồng bộ gần nhất và giữ nguyên bộ nhớ đệm nếu gặp sự cố mạng.
+- 🚨 **Xử lý lỗi thông minh**: Thông báo rõ ràng khi token hết hạn/sai (401 kèm nút **Reconnect**), thiếu quyền (403), giới hạn lượt gọi GitHub API (Rate Limit kèm thời gian reset/Retry-After) hoặc mất kết nối mạng.
+- 🔌 **Ngắt kết nối an toàn (Disconnect)**: Hủy ngay các tác vụ mạng đang chạy, xóa sạch toàn bộ token, dữ liệu đệm và DOM khỏi trình duyệt, đưa extension về màn hình thiết lập ban đầu.
+- ⚡ **Thuần Vanilla + Zero-dependency Tests**: Viết bằng HTML5, CSS3 và ES Modules, không cần build step, kèm bộ test tự động chạy trực tiếp bằng `node --test`.
 
 ---
 
@@ -41,6 +41,10 @@ Một tiện ích mở rộng (Chrome Extension) hiện đại, gọn gàng, s�
 │   ├── icon16.png             # Icon kích thước 16x16 px
 │   ├── icon48.png             # Icon kích thước 48x48 px
 │   └── icon128.png            # Icon kích thước 128x128 px
+├── tests/                     # Bộ kiểm thử tự động thuần Node.js (node --test)
+│   ├── api.test.mjs
+│   ├── storage.test.mjs
+│   └── popup.test.mjs
 └── README.md                  # Hướng dẫn sử dụng & giới thiệu
 ```
 
@@ -61,7 +65,9 @@ Một tiện ích mở rộng (Chrome Extension) hiện đại, gọn gàng, s�
 
 ## 🔑 Hướng dẫn tạo GitHub Personal Access Token (PAT)
 
-Để xem được thông tin tài khoản và danh sách repository cá nhân, bạn chỉ cần tạo một token có quyền **chỉ đọc (Read-only)**:
+Extension hỗ trợ cả **Fine-grained PAT** (khuyến nghị vì bảo mật theo quyền tối thiểu) và **Classic PAT** (chọn scope `repo` hoặc `public_repo` + `read:user`).
+
+Để xem được thông tin tài khoản và danh sách repository cá nhân với Fine-grained PAT, bạn chỉ cần tạo một token có quyền **chỉ đọc (Read-only)**:
 
 1. Đăng nhập vào GitHub trên trình duyệt.
 2. Bấm vào ảnh đại diện của bạn ở góc trên bên phải → chọn **Settings**.
@@ -132,4 +138,14 @@ cd GitHub-Repository-Viewer
 - Bấm vào nút **Disconnect** màu đỏ ở góc trên bên phải.
 - Toàn bộ token bí mật, ảnh đại diện và danh sách repository đã lưu trong `chrome.storage.local` sẽ được xóa hoàn toàn khỏi trình duyệt.
 - Giao diện lập tức quay về màn hình nhập token ban đầu.
+
+---
+
+## 🧪 Chạy kiểm thử tự động
+
+Dự án sử dụng `node:test` tích hợp sẵn trong Node.js (v20+), không cần cài đặt thêm gói `npm`:
+
+```bash
+node --test tests/*.test.mjs
+```
 
